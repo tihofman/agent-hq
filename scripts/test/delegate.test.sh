@@ -559,6 +559,8 @@ FAKE_QUOTA=1 run_delegate
 jq -se 'length == 2 and (.[0] | index("gemini-4-carbon-high")) != null and (.[1] | index("claude-sonnet-5-5-high")) != null and (.[1] | index("--conversation")) == null' \
   "$TEST_DIR/worker.calls" >/dev/null || fail 'quota: gemini then claude-sonnet-5-5-high in a fresh conversation'
 grep -q 'falling back to claude-sonnet-5-5-high' "$TEST_DIR/stdout" || fail 'fallback announced'
+grep -q 'unbound variable' "$TEST_DIR/stdout" && fail 'no unbound variable on fallback'
+grep -q 'User-Anweisung' "$TEST_DIR/stdout" && fail 'no user-instruction line on fallback'
 UNTIL="$(cat "$QUOTA_FILE")"
 NOW="$(date +%s)"
 [ "$UNTIL" -gt $((NOW + 7400)) ] && [ "$UNTIL" -le $((NOW + 7500)) ] || fail 'quota reset recorded from "Resets in 2h5m0s"'
@@ -570,6 +572,17 @@ export AGENT_MODEL="gemini-4-hydrogen-xhigh"
 : > "$TEST_DIR/worker.calls"
 FAKE_QUOTA=1 run_delegate
 jq -se 'length == 1 and (.[0] | index("claude-opus-5-5-high")) != null' "$TEST_DIR/worker.calls" >/dev/null || fail 'xhigh falls back to opus'
+for stale in garbage 1; do
+  echo "$stale" > "$QUOTA_FILE"
+  export AGENT_MODEL="gemini-4-carbon-high"
+  : > "$TEST_DIR/worker.calls"
+  run_delegate
+  jq -se 'length == 1 and (.[0] | index("gemini-4-carbon-high")) != null' "$TEST_DIR/worker.calls" >/dev/null || fail "stale quota file ($stale) tries gemini"
+done
+rm -f "$QUOTA_FILE"
+: > "$TEST_DIR/worker.calls"
+FAKE_QUOTA=1 AGY_FALLBACK_MODEL=claude-opus-5-5-low run_delegate
+jq -se 'length == 2 and (.[1] | index("claude-opus-5-5-low")) != null' "$TEST_DIR/worker.calls" >/dev/null || fail 'AGY_FALLBACK_MODEL override'
 rm -f "$QUOTA_FILE"
 export AGENT_MODEL="claude-sonnet-5-5-high"
 : > "$TEST_DIR/worker.calls"

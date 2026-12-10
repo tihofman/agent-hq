@@ -94,9 +94,9 @@ agy_fallback_model() {
 }
 
 agy_gemini_blocked() {
-  local until
-  until="$(cat "$AGY_QUOTA_FILE" 2>/dev/null || true)"
-  [[ "$until" =~ ^[0-9]+$ ]] && [ "$(date +%s)" -lt "$until" ]
+  local reset_at
+  reset_at="$(cat "$AGY_QUOTA_FILE" 2>/dev/null || true)"
+  [[ "$reset_at" =~ ^[0-9]+$ ]] && [ "$(date +%s)" -lt "$reset_at" ]
 }
 
 agy_record_quota() { # "Resets in 4h38m21s" from the log; 1h if absent
@@ -321,6 +321,7 @@ if [ "$AGENT" = claude ]; then
 fi
 NEXT_PROMPT="$PROMPT"
 CORRECTIONS=
+INSTRUCTION=
 ATTEMPT=0
 FELL_BACK=
 if agy_uses_gemini && agy_gemini_blocked; then
@@ -348,7 +349,7 @@ while :; do
     printf 'session id: %s\n' "$CLAUDE_SESSION_ID" | tee -a "$LOG"
   fi
   hq_event TASK_HANDOVER
-  if [ "$ATTEMPT" -gt 0 ]; then
+  if [ -n "$INSTRUCTION" ]; then
     printf '>>> User-Anweisung: %s\n' "$INSTRUCTION" | tee -a "$LOG"
   fi
 
@@ -380,6 +381,7 @@ while :; do
       "${AGENT_MODEL:-default}" "$(agy_fallback_model)" | tee -a "$LOG"
     AGENT_MODEL="$(agy_fallback_model)"
     FELL_BACK=1
+    INSTRUCTION=
     SESSION= # a model switch starts a fresh conversation
     NEXT_PROMPT="${PROMPT}${CORRECTIONS}
 Hinweis: Ein vorheriger Lauf brach wegen Quota ab. Prüfe zuerst git status und git diff und setze vorhandene Teilarbeit fort, statt neu zu beginnen."
