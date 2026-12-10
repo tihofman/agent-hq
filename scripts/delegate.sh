@@ -75,6 +75,41 @@ agy_command() {
   [ -z "$SESSION" ] || CMD+=(--conversation "$SESSION")
 }
 
+# Gemini quota fallback (#172): agy also serves Claude models with their own quota.
+AGY_QUOTA_FILE="$LOG_DIR/agy-gemini-quota-until"
+
+agy_uses_gemini() {
+  [ "$AGENT" != codex ] && [ "$AGENT" != claude ] &&
+    { [ -z "${AGENT_MODEL:-}" ] || [[ "$AGENT_MODEL" == gemini-* ]]; }
+}
+
+agy_fallback_model() {
+  if [ -n "${AGY_FALLBACK_MODEL:-}" ]; then
+    echo "$AGY_FALLBACK_MODEL"
+  elif [[ "${AGENT_MODEL:-}" == *hydrogen* || "${AGENT_MODEL:-}" == *xhigh* ]]; then
+    echo claude-opus-5-5-high
+  else
+    echo claude-sonnet-5-5-high
+  fi
+}
+
+agy_gemini_blocked() {
+  local reset_at
+  reset_at="$(cat "$AGY_QUOTA_FILE" 2>/dev/null || true)"
+  [[ "$reset_at" =~ ^[0-9]+$ ]] && [ "$(date +%s)" -lt "$reset_at" ]
+}
+
+agy_record_quota() { # "Resets in 4h38m21s" from the log; 1h if absent
+  local reset h=0 m=0 s=0
+  reset="$(grep -oE 'Resets in [0-9hms]+' "$LOG" | tail -n1 | cut -d ' ' -f3)"
+  [[ "$reset" =~ ([0-9]+)h ]] && h="${BASH_REMATCH[1]}"
+  [[ "$reset" =~ ([0-9]+)m ]] && m="${BASH_REMATCH[1]}"
+  [[ "$reset" =~ ([0-9]+)s ]] && s="${BASH_REMATCH[1]}"
+  local secs=$((h * 3600 + m * 60 + s))
+  [ "$secs" -gt 0 ] || secs=3600
+  echo $(($(date +%s) + secs)) > "$AGY_QUOTA_FILE"
+}
+
 session_name() { # <agent> - <project> - <ticket> - <title>, empty parts skipped
   local project="${HQ_REPO:-}" ticket="${TICKET_ID:-}" part name="$1"
   project="${project##*/}"
@@ -286,7 +321,14 @@ if [ "$AGENT" = claude ]; then
 fi
 NEXT_PROMPT="$PROMPT"
 CORRECTIONS=
+INSTRUCTION=
 ATTEMPT=0
+FELL_BACK=
+if agy_uses_gemini && agy_gemini_blocked; then
+  AGENT_MODEL="$(agy_fallback_model)"
+  FELL_BACK=1
+  echo ">>> agy Gemini quota still exhausted; using $AGENT_MODEL"
+fi
 while :; do
   RUN_ID="$(date +%s)-$$-$ATTEMPT"
   LOG="$LOG_DIR/$RUN_ID.log"
@@ -307,7 +349,7 @@ while :; do
     printf 'session id: %s\n' "$CLAUDE_SESSION_ID" | tee -a "$LOG"
   fi
   hq_event TASK_HANDOVER
-  if [ "$ATTEMPT" -gt 0 ]; then
+  if [ -n "$INSTRUCTION" ]; then
     printf '>>> User-Anweisung: %s\n' "$INSTRUCTION" | tee -a "$LOG"
   fi
 
@@ -332,6 +374,19 @@ while :; do
     hq_event TASK_COMPLETE "$PID" 0
   else
     hq_event TASK_FAILED "$PID" "$CODE"
+  fi
+  if [ -z "$FELL_BACK" ] && agy_uses_gemini && grep -q 'RESOURCE_EXHAUSTED' "$LOG"; then
+    agy_record_quota
+    printf '>>> agy Gemini quota exhausted (%s); falling back to %s\n' \
+      "${AGENT_MODEL:-default}" "$(agy_fallback_model)" | tee -a "$LOG"
+    AGENT_MODEL="$(agy_fallback_model)"
+    FELL_BACK=1
+    INSTRUCTION=
+    SESSION= # a model switch starts a fresh conversation
+    NEXT_PROMPT="${PROMPT}${CORRECTIONS}
+Hinweis: Ein vorheriger Lauf brach wegen Quota ab. Prüfe zuerst git status und git diff und setze vorhandene Teilarbeit fort, statt neu zu beginnen."
+    ATTEMPT=$((ATTEMPT + 1))
+    continue
   fi
   [ -f "$MSG" ] || break
   INSTRUCTION="$(cat "$MSG")"
