@@ -31,6 +31,14 @@ if [ "${FAKE_WAIT:-0}" = 1 ]; then
   trap 'echo terminated > "$WORKER_PID_FILE.term"; exit 143' TERM
   while :; do sleep 0.05; done
 fi
+if [ "${FAKE_QUOTA:-0}" = 1 ]; then
+  model=; prev=
+  for a in "$@"; do [ "$prev" = --model ] && model="$a"; prev="$a"; done
+  if [ -z "$model" ] || [[ "$model" == gemini-* ]] || [ "${FAKE_QUOTA_ALL:-0}" = 1 ]; then
+    echo 'AGY_ERROR: {"short_error":"RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 2h5m0s."}'
+    exit 3
+  fi
+fi
 [ -z "${FAKE_LAST_LINE:-}" ] || echo "$FAKE_LAST_LINE"
 exit "${FAKE_EXIT:-0}"
 WORKER
@@ -539,5 +547,37 @@ jq -se '
   all($e[]; .data | has("title") | not)
 ' "$TEST_DIR/events" >/dev/null || fail 'no title field when T-N ticket file does not exist'
 pass 'local T-N ticket: extracted from docs/tickets/T-N-*.md when present, omitted when missing'
+
+
+# Gemini quota fallback (#172)
+QUOTA_FILE="$AGENT_HQ_LOG_DIR/agy-gemini-quota-until"
+rm -f "$QUOTA_FILE"
+export AGENT_MODEL="gemini-4-carbon-high"
+: > "$TEST_DIR/worker.calls"
+FAKE_QUOTA=1 run_delegate
+[ "$CODE" = 0 ] || fail 'quota fallback run exits 0'
+jq -se 'length == 2 and (.[0] | index("gemini-4-carbon-high")) != null and (.[1] | index("claude-sonnet-5-5-high")) != null and (.[1] | index("--conversation")) == null' \
+  "$TEST_DIR/worker.calls" >/dev/null || fail 'quota: gemini then claude-sonnet-5-5-high in a fresh conversation'
+grep -q 'falling back to claude-sonnet-5-5-high' "$TEST_DIR/stdout" || fail 'fallback announced'
+UNTIL="$(cat "$QUOTA_FILE")"
+NOW="$(date +%s)"
+[ "$UNTIL" -gt $((NOW + 7400)) ] && [ "$UNTIL" -le $((NOW + 7500)) ] || fail 'quota reset recorded from "Resets in 2h5m0s"'
+: > "$TEST_DIR/worker.calls"
+FAKE_QUOTA=1 run_delegate
+[ "$CODE" = 0 ] || fail 'blocked run exits 0'
+jq -se 'length == 1 and (.[0] | index("claude-sonnet-5-5-high")) != null' "$TEST_DIR/worker.calls" >/dev/null || fail 'blocked: gemini skipped'
+export AGENT_MODEL="gemini-4-hydrogen-xhigh"
+: > "$TEST_DIR/worker.calls"
+FAKE_QUOTA=1 run_delegate
+jq -se 'length == 1 and (.[0] | index("claude-opus-5-5-high")) != null' "$TEST_DIR/worker.calls" >/dev/null || fail 'xhigh falls back to opus'
+rm -f "$QUOTA_FILE"
+export AGENT_MODEL="claude-sonnet-5-5-high"
+: > "$TEST_DIR/worker.calls"
+FAKE_QUOTA=1 FAKE_QUOTA_ALL=1 run_delegate
+[ "$CODE" = 3 ] || fail 'claude model quota error is not retried'
+jq -se 'length == 1' "$TEST_DIR/worker.calls" >/dev/null || fail 'claude model: single call'
+[ ! -f "$QUOTA_FILE" ] || fail 'claude model: no quota file'
+unset AGENT_MODEL
+pass 'agy Gemini quota falls back to Claude models once and remembers the reset'
 
 stop_server
